@@ -52,6 +52,22 @@ def test_homematic_duty_cycle_317():
     assert d.call("set_temperature", {"temperature": 19}, w.now + 3700).ok
 
 
+def test_duty_cycle_rollback_keeps_state_and_retries_use_the_budget_626():
+    w, d = _one("homematic_ip_trv")
+    q = d.quirks[0]
+    q.p.update(budget_per_hour=4, pre_used=4, attempts_cost=True, when_exhausted="rollback")
+    d.force_mode("heat")
+    before = d.state(w.now)
+    result = d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    assert result.ok and not result.changed
+    assert d.state(w.now) == before
+    # Commanded every 30 s the budget never comes back
+    for i in range(1, 121):
+        assert not d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now + i * 30).changed
+    # Left alone for an hour it does
+    assert d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now + 120 * 30 + 3601).changed
+
+
 def test_state_lag_shows_old_state():
     w, d = _one("daikin_ac")
     d.call("set_hvac_mode", {"hvac_mode": "cool"}, w.now)

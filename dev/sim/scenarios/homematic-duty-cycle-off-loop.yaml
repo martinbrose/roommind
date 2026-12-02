@@ -1,0 +1,50 @@
+name: homematic-duty-cycle-off-loop
+description: >
+  Homematic IP TRV behind a CCU whose radio duty cycle is used up (other devices on the same
+  CCU). The room is above its target, so RoomMind switches the valve off ("When idle: Turn
+  off", the default). Homematic(IP) Local takes the call but cannot deliver it and rolls the
+  valve back, and every repeat still costs airtime (COMMAND_RETRY). RoomMind sent the off
+  again every 30 s cycle, so the CCU never got its budget back and the valve kept heating
+  (#626). With the retry wait the repeats thin out, the budget recovers and the off lands.
+refs: [626, 317]
+tags: [trv, commands]
+start: 2026-01-12T00:00
+duration: 8h
+location: {latitude: 52.5, longitude: 13.4, time_zone: Europe/Berlin}
+weather: {profile: winter-cold}
+house:
+  building: bestand_teilsaniert
+  outdoor: {sensors: {temperature: sensor.aussen_temp}}
+  rooms:
+    schlafzimmer:
+      name: Schlafzimmer
+      floor_area_m2: 16
+      initial: {temperature: 23.0}
+      windows: [{orientation: N, area_m2: 1.8}]
+      devices:
+        - entity_id: climate.schlafzimmer_trv
+          profile: generic_trv
+          capabilities: {min_temp: 5, max_temp: 30.5}
+          quirks:
+            - {type: duty_cycle, budget_per_hour: 30, pre_used: 30, attempts_cost: true, when_exhausted: rollback}
+      sensors: {temperature: {entity_id: sensor.schlafzimmer_temp}}
+roommind:
+  settings:
+    outdoor_temp_sensor: sensor.aussen_temp
+    weather_entity: weather.simhome
+    control_mode: mpc
+  rooms:
+    schlafzimmer:
+      devices: [{entity_id: climate.schlafzimmer_trv, type: trv, heating_system_type: radiator, idle_action: "off"}]
+      temperature_sensor: sensor.schlafzimmer_temp
+      climate_mode: heat_only
+      comfort_temp: 19.5
+      eco_temp: 17.0
+timeline:
+  # The valve runs on its own setpoint when RoomMind starts (CCU program, or turned up by hand)
+  - {at: "+0m", do: device.manual, entity_id: climate.schlafzimmer_trv, hvac_mode: heat, temperature: 22}
+expect:
+  - {invariant: no_rejected_commands}
+  - {invariant: max_commands_per_hour, entity_id: climate.schlafzimmer_trv, limit: 20}
+  - {check: "dev('climate.schlafzimmer_trv').mode == 'off'", at: "+3h", label: the off reaches the valve once the duty cycle recovers}
+  - {check: "room.schlafzimmer.current_temp < 20.5", at: "+8h", label: the room cools down instead of staying at the valve's own setpoint}

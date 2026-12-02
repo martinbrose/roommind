@@ -79,25 +79,42 @@ class RejectValues(Quirk):
 
 @register("duty_cycle")
 class DutyCycle(Quirk):
-    """Radio duty-cycle budget (#317 Homematic): too many frames per hour get rejected."""
+    """Radio duty-cycle budget (#317 Homematic): too many frames per hour get rejected.
+
+    ``attempts_cost``: a refused command still uses airtime, the CCU sends and repeats it
+    (COMMAND_RETRY), so a device commanded every cycle never gets its budget back (#626).
+    ``when_exhausted``: ``reject`` (the call fails) or ``rollback`` (the call returns but the
+    device keeps its state: Homematic(IP) Local rolls back what the radio could not deliver, #626).
+    ``pre_used``: frames already used in the hour before the first command (other devices on
+    the same CCU).
+    """
 
     def __init__(self, params: dict[str, Any]) -> None:
         super().__init__(params)
         self.sent: deque[float] = deque()
+        self.seeded = False
 
     def before_command(self, dev, service, data, now):  # noqa: ANN001, ANN201
+        if not self.seeded:
+            self.seeded = True
+            self.sent.extend([now] * int(self.p.get("pre_used", 0)))
         while self.sent and now - self.sent[0] > 3600:
             self.sent.popleft()
         if len(self.sent) >= int(self.p.get("budget_per_hour", 30)):
+            if self.p.get("attempts_cost"):
+                self.sent.append(now)
+            if self.p.get("when_exhausted", "reject") == "rollback":
+                return CommandResult(True, "rolled back", changed=False)
             return CommandResult(False, self.p.get("reject_message", "duty cycle exhausted"))
         self.sent.append(now)
         return None
 
     def snapshot(self):  # noqa: ANN201
-        return {"sent": list(self.sent)}
+        return {"sent": list(self.sent), "seeded": self.seeded}
 
     def restore(self, data):  # noqa: ANN001, ANN201
         self.sent = deque(data.get("sent", []))
+        self.seeded = bool(data.get("seeded", self.sent))
 
 
 @register("command_side_effect")
