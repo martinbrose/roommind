@@ -8,10 +8,12 @@ hysteresis rules.
 
 from __future__ import annotations
 
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.roommind.const import COMMAND_RETRY_BASE_SECONDS
 from custom_components.roommind.coordinator import RoomMindCoordinator
 from custom_components.roommind.managers.heat_source_orchestrator import (
     DeviceCommand,
@@ -402,7 +404,10 @@ class TestHeatSourceIntegration:
         hass.services.async_call.reset_mock()
         coordinator._mode_on_since["living_room"] = coordinator._mode_on_since.get("living_room", 0) - 4000
         hass.states.get = MagicMock(side_effect=_make_hass_states(temp="17.0", outdoor_temp="10.0"))
-        await coordinator._async_update_data()
+        # The mocked TRV never shows the heat it got in cycle 1: the repeat waits its retry time (#626)
+        later = time.monotonic() + COMMAND_RETRY_BASE_SECONDS
+        with patch("custom_components.roommind.control.mpc_controller._now", return_value=later):
+            await coordinator._async_update_data()
 
         assert "living_room" not in coordinator._heat_source_states, (
             "Heat source state should be removed when orchestration is disabled"

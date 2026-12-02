@@ -544,7 +544,14 @@ async def test_drain_phase_reasserts_idle_each_cycle(monkeypatch):
     assert mgr.state_for(AC_EID).phase == "drain"
     off_calls_after_start = len(off_calls())
 
-    now[0] += 60.0  # still well inside the 3 min drain window
+    # The unit takes the off, as the next cycle shows, then drifts back on
+    ac_state = hass.states.get.return_value
+    ac_state.state = "off"
+    now[0] += 30.0
+    await process(mgr, mode="idle", settings=settings)
+    ac_state.state = "cool"
+
+    now[0] += 30.0  # still well inside the 3 min drain window
     await process(mgr, mode="idle", settings=settings)
 
     assert mgr.state_for(AC_EID).phase == "drain"

@@ -6,8 +6,9 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.roommind.const import TargetTemps
+from custom_components.roommind.const import COMMAND_RETRY_BASE_SECONDS, TargetTemps
 from custom_components.roommind.control.mpc_controller import (
+    _CALL_HELD,
     MPCController,
     _last_commands,
     _resolve_idle_setpoint,
@@ -2533,7 +2534,7 @@ async def test_call_cache_different_entities_independent():
 
 
 @pytest.mark.asyncio
-async def test_turn_off_cache_invalidated_by_heat_command():
+async def test_turn_off_cache_invalidated_by_heat_command(retry_clock):
     """After turning off via cache, a heat command goes through (different service intent)."""
     hass = build_hass()
     state = MagicMock()
@@ -2557,8 +2558,10 @@ async def test_turn_off_cache_invalidated_by_heat_command():
     await ctrl._call("set_temperature", {"entity_id": "climate.trv", "temperature": 25.0})
     assert hass.services.async_call.call_count == 3
 
-    # Turn off again → goes through (state is "heat", no cache for off)
-    # Sends set_hvac_mode(off) + defense-in-depth set_temperature(min_temp)
+    # Turn off again a cycle later → goes through (state is "heat", no cache for off)
+    # Sends set_hvac_mode(off) + defense-in-depth set_temperature(min_temp); the device
+    # never showed the first off, so the repeat waits its 1 min retry time (#626)
+    retry_clock["now"] += COMMAND_RETRY_BASE_SECONDS
     await async_turn_off_climate(hass, "climate.trv")
     assert hass.services.async_call.call_count == 5
 
@@ -2705,8 +2708,8 @@ async def test_turn_off_cache_works_for_none_state():
 
 
 @pytest.mark.asyncio
-async def test_turn_off_fallback_retries_when_device_still_active():
-    """Heat-only TRV with state='heat', temp=None, cache has min_temp → re-sent (#134)."""
+async def test_turn_off_fallback_retries_when_device_still_active(retry_clock):
+    """Heat-only TRV with state='heat', temp=None, cache has min_temp → re-sent (#134) after its wait (#626)."""
     hass = build_hass()
     state = MagicMock()
     state.state = "heat"
@@ -2722,14 +2725,20 @@ async def test_turn_off_fallback_retries_when_device_still_active():
     await async_turn_off_climate(hass, "climate.trv", area_id="bedroom")
     assert hass.services.async_call.call_count == 1
 
-    # Second call: device still in "heat" → cache bypassed, command re-sent
+    # Next cycle: device still in "heat" → cache bypassed, but the retry wait still runs
+    retry_clock["now"] += 30
+    await async_turn_off_climate(hass, "climate.trv", area_id="bedroom")
+    assert hass.services.async_call.call_count == 1
+
+    # Once the wait is over the command is re-sent
+    retry_clock["now"] += COMMAND_RETRY_BASE_SECONDS - 30
     await async_turn_off_climate(hass, "climate.trv", area_id="bedroom")
     assert hass.services.async_call.call_count == 2
 
 
 @pytest.mark.asyncio
-async def test_call_cache_retries_when_device_contradicts():
-    """_call() with state='heat', temp=None, cache has same temp → re-sent (#134)."""
+async def test_call_cache_retries_when_device_contradicts(retry_clock):
+    """_call() with state='heat', temp=None, cache has same temp → re-sent (#134) after its wait (#626)."""
     hass = build_hass()
     state = MagicMock()
     state.state = "heat"
@@ -2743,7 +2752,13 @@ async def test_call_cache_retries_when_device_contradicts():
     await ctrl._call("set_temperature", {"entity_id": "climate.living_trv", "temperature": 21.0})
     assert hass.services.async_call.call_count == 1
 
-    # Same command again: device reports state (not unavailable), so cache is NOT consulted
+    # Same command again: device reports state (not unavailable), so cache is NOT consulted,
+    # but the device does not show it yet: held until its retry time
+    result = await ctrl._call("set_temperature", {"entity_id": "climate.living_trv", "temperature": 21.0})
+    assert result == _CALL_HELD
+    assert hass.services.async_call.call_count == 1
+
+    retry_clock["now"] += COMMAND_RETRY_BASE_SECONDS
     await ctrl._call("set_temperature", {"entity_id": "climate.living_trv", "temperature": 21.0})
     assert hass.services.async_call.call_count == 2
 

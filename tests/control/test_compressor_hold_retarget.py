@@ -496,24 +496,26 @@ async def test_failed_send_does_not_move_the_reference():
 
 
 @pytest.mark.asyncio
-async def test_failed_hold_send_is_retried_once_per_cycle():
-    """Like before the hold: one attempt per cycle while it fails, a single send once it works."""
+async def test_failed_hold_send_is_retried_after_its_wait(retry_clock):
+    """While it fails the send waits 1, then 2 min between attempts (#626); a single send once it works."""
     hass, ctrl = _setup(_state("heat"))
     eco = TargetTemps(heat=17.0, cool=27.0)
     await _run_active(hass, ctrl, MODE_HEATING, COMFORT, current_temp=19.0)
     hass.services.async_call.reset_mock()
     hass.services.async_call.side_effect = RuntimeError("device offline")
     attempts = []
-    for _ in range(3):
+    for _ in range(6):  # cycles 30 s apart
         hass.services.async_call.reset_mock()
         await ctrl.async_apply(MODE_IDLE, eco, current_temp=19.5, compressor_forced_on=HELD)
         attempts.append(len(_sent(hass)))
-    assert attempts == [1, 1, 1]
+        retry_clock["now"] += 30
+    assert attempts == [1, 0, 1, 0, 0, 0]
 
     hass.services.async_call.side_effect = None
     hass.services.async_call.reset_mock()
     await ctrl.async_apply(MODE_IDLE, eco, current_temp=19.5, compressor_forced_on=HELD)
     assert len(_sent(hass)) == 1
+    retry_clock["now"] += 30
     hass.services.async_call.reset_mock()
     await ctrl.async_apply(MODE_IDLE, eco, current_temp=19.5, compressor_forced_on=HELD)
     assert _sent(hass) == []
@@ -584,15 +586,19 @@ async def test_overshoot_may_be_sent_again_in_the_next_hold():
 
 
 @pytest.mark.asyncio
-async def test_failed_overshoot_send_is_retried_once_per_cycle():
+async def test_failed_overshoot_send_is_retried_after_its_wait(retry_clock):
     hass, ctrl = _setup(_state("heat"))
     band = TargetTemps(heat=21.0, cool=22.5)
     await _run_active(hass, ctrl, MODE_HEATING, band, current_temp=19.0)
     hass.services.async_call.side_effect = RuntimeError("device offline")
-    for _ in range(3):
+    attempts = []
+    for _ in range(4):  # cycles 30 s apart
         hass.services.async_call.reset_mock()
         await ctrl.async_apply(MODE_IDLE, band, current_temp=22.8, compressor_forced_on=HELD)
-        assert len(_sent(hass)) == 1
+        attempts.append(len(_sent(hass)))
+        retry_clock["now"] += 30
+    assert attempts == [1, 0, 1, 0]
+    retry_clock["now"] += 90  # past the second, 2 min wait
     hass.services.async_call.side_effect = None
     hass.services.async_call.reset_mock()
     await ctrl.async_apply(MODE_IDLE, band, current_temp=22.8, compressor_forced_on=HELD)
@@ -669,7 +675,7 @@ async def test_throttle_is_sent_once_per_hold_and_again_in_the_next_one():
 
 
 @pytest.mark.asyncio
-async def test_failed_throttle_is_retried_next_cycle():
+async def test_failed_throttle_is_retried_after_its_wait(retry_clock):
     hass, ctrl = _setup(_state("heat", current_temperature=23.0), room=_heat_only())
     await _run_active(hass, ctrl, MODE_HEATING, COMFORT, current_temp=19.0)
     hass.services.async_call.side_effect = RuntimeError("device offline")
@@ -678,6 +684,10 @@ async def test_failed_throttle_is_retried_next_cycle():
     assert len(_sent(hass)) == 1
     hass.services.async_call.side_effect = None
     hass.services.async_call.reset_mock()
+    retry_clock["now"] += 30  # next cycle: still in its 1 min wait, the hold has not used it up
+    await ctrl.async_apply(MODE_IDLE, COMFORT, current_temp=21.6, compressor_forced_on=HELD)
+    assert _sent(hass) == []
+    retry_clock["now"] += 30
     await ctrl.async_apply(MODE_IDLE, COMFORT, current_temp=21.6, compressor_forced_on=HELD)
     assert len(_sent(hass)) == 1
 

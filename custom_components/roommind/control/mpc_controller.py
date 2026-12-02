@@ -27,6 +27,8 @@ from ..const import (
     CLIMATE_MODE_COOL_ONLY,
     CLIMATE_MODE_HEAT_ONLY,
     COMMAND_CACHE_REASSERT_SECONDS,
+    COMMAND_RETRY_BASE_SECONDS,
+    COMMAND_RETRY_MAX_SECONDS,
     COMPRESSOR_HOLD_RETARGET_TOLERANCE,
     CONTROL_MODE_BANGBANG,
     DEFAULT_COMFORT_WEIGHT,
@@ -138,6 +140,7 @@ _CALL_SENT = "sent"  # a command went to the device
 _CALL_CONFIRMED = "confirmed"  # nothing sent: the device state or the sent-command cache already holds the value
 _CALL_SKIPPED = "skipped"  # nothing sent: deadband, unsupported mode or handled elsewhere
 _CALL_FAILED = "failed"  # the service call raised or timed out
+_CALL_HELD = "held"  # nothing sent: the same command failed or did not take, its retry wait runs (#626)
 _COOLING_SIDE_STATES = ("cool", "dry")
 # states that cool only on devices which offer "cool" (a TRV in them is a heating device)
 _COOLING_CAPABLE_STATES = ("heat_cool", "auto")
@@ -145,6 +148,126 @@ _COOLING_CAPABLE_STATES = ("heat_cool", "auto")
 
 def _now() -> float:
     return time.monotonic()
+
+
+@dataclass
+class _Attempt:
+    """The last command of one service sent to a device that has not been seen to take yet (#626)."""
+
+    signature: frozenset[tuple[str, Any]]
+    strikes: int  # sends of it so far that the device does not show
+    failed: bool  # the last send raised or timed out
+    retry_at: float  # monotonic; until then the command is held back
+
+
+# Per (entity, service). Without it a command the device does not take goes out again every
+# 30 s cycle: an integration that rolls back what the radio could not deliver (Homematic
+# when the CCU's duty cycle is used up) shows the old state, RoomMind sends again, and each
+# send uses up more of the budget the device needs to recover.
+_attempts: dict[tuple[str, str], _Attempt] = {}
+
+
+def _signature(data: dict) -> frozenset[tuple[str, Any]]:
+    """What a climate call asks for, without the entity; setpoints to 0.1 like the redundancy checks."""
+    items: list[tuple[str, Any]] = []
+    for key, value in data.items():
+        if key == "entity_id":
+            continue
+        norm: Any = value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            norm = round(float(value), 1)
+        elif not isinstance(value, (str, bool, type(None))):
+            norm = repr(value)
+        items.append((key, norm))
+    return frozenset(items)
+
+
+def _describe(service: str, data: dict) -> str:
+    args = ", ".join(f"{k}={v}" for k, v in data.items() if k != "entity_id")
+    return f"climate.{service}({args})"
+
+
+def _held_back(entity_id: str, service: str, data: dict, *, area_id: str) -> bool:
+    """True while a command has to wait before it goes out again.
+
+    Held back: the same command, sent before and not yet shown by the device, until its
+    retry time; and after a failed send any value of the service, since the device or its
+    radio did not answer (a recomputed proportional setpoint differs every cycle, #317).
+    A different command after a delivered one is a new decision and goes out at once.
+    """
+    attempt = _attempts.get((entity_id, service))
+    if attempt is None:
+        return False
+    now = _now()
+    if now >= attempt.retry_at:
+        return False
+    if not attempt.failed and attempt.signature != _signature(data):
+        return False
+    _LOGGER.debug(
+        "Area '%s': holding back %s on '%s' for %d s (%d earlier send(s) %s)",
+        area_id,
+        _describe(service, data),
+        entity_id,
+        math.ceil(attempt.retry_at - now),
+        attempt.strikes,
+        "failed" if attempt.failed else "not shown by the device",
+    )
+    return True
+
+
+def _note_sent(entity_id: str, service: str, data: dict, state: Any, *, area_id: str, failed: bool = False) -> None:
+    """Record a send (delivered or failed) and when the same command may go out again.
+
+    A delivered send to a device without usable state is not kept: RoomMind could never
+    see it take, and the sent-command cache already decides its repeats (#416).
+    """
+    key = (entity_id, service)
+    if not failed and _should_use_cache(state):
+        _attempts.pop(key, None)
+        return
+    now = _now()
+    signature = _signature(data)
+    previous = _attempts.get(key)
+    # A repeat: the same command again, or another failure while the device does not answer.
+    # Not one: a record long past its retry time, or another value after a delivered send.
+    repeat = (
+        previous is not None
+        and now < previous.retry_at + COMMAND_RETRY_MAX_SECONDS
+        and (previous.signature == signature or (failed and previous.failed))
+    )
+    strikes = previous.strikes + 1 if repeat and previous is not None else 1
+    wait = min(COMMAND_RETRY_BASE_SECONDS * 2 ** (strikes - 1), COMMAND_RETRY_MAX_SECONDS)
+    _attempts[key] = _Attempt(signature=signature, strikes=strikes, failed=failed, retry_at=now + wait)
+    if strikes > 1:
+        _LOGGER.info(
+            "Area '%s': %s to '%s' %s (send %d of it without the device showing it); next try in %d s at the earliest",
+            area_id,
+            _describe(service, data),
+            entity_id,
+            "failed again" if failed else "sent again",
+            strikes,
+            wait,
+        )
+
+
+def _note_shown(entity_id: str, service: str, data: dict, *, area_id: str) -> None:
+    """The device shows what *data* asks for, which RoomMind wants now: no retry is pending.
+
+    A failed send of another value stays: that the device shows an old value says
+    nothing about whether it answers again.
+    """
+    key = (entity_id, service)
+    attempt = _attempts.get(key)
+    if attempt is None:
+        return
+    same = attempt.signature == _signature(data)
+    if attempt.failed and not same:
+        return
+    del _attempts[key]
+    if same and attempt.strikes > 1:
+        _LOGGER.info(
+            "Area '%s': '%s' shows %s after %d sends", area_id, entity_id, _describe(service, data), attempt.strikes
+        )
 
 
 def _controlled_setpoints(data: dict, temp_intent: str) -> dict[str, float]:
@@ -351,6 +474,7 @@ def clear_command_cache() -> None:
     _hold_modulated.clear()
     _off_sent.clear()
     _reports_stop.clear()
+    _attempts.clear()
     clear_valve_cache()
 
 
@@ -400,6 +524,7 @@ async def _send_idle_setpoint(
     current = state.attributes.get("temperature")
     if current is not None and round(float(current), 1) == round(setpoint, 1):
         _setpoint_override_warned.discard(entity_id)
+        _note_shown(entity_id, "set_temperature", {"temperature": setpoint}, area_id=area_id)
         return
 
     dev_min = state.attributes.get("min_temp")
@@ -419,6 +544,9 @@ async def _send_idle_setpoint(
         except (ValueError, TypeError):
             pass
     if current is not None and round(float(current), 1) == round(setpoint, 1):
+        _note_shown(entity_id, "set_temperature", {"temperature": setpoint}, area_id=area_id)
+        return
+    if _held_back(entity_id, "set_temperature", {"temperature": setpoint}, area_id=area_id):
         return
 
     cached = _last_commands.get(entity_id)
@@ -448,8 +576,8 @@ async def _send_idle_setpoint(
             "set_temperature",
             {"entity_id": entity_id, "temperature": setpoint},
         )
-        _remember_command(entity_id, "set_temperature", {"temperature": setpoint})
     except Exception:  # noqa: BLE001
+        _note_sent(entity_id, "set_temperature", {"temperature": setpoint}, state, area_id=area_id, failed=True)
         _LOGGER.warning(
             "Area '%s': climate.set_temperature(%.1f) failed on '%s'",
             area_id,
@@ -457,9 +585,15 @@ async def _send_idle_setpoint(
             entity_id,
             exc_info=True,
         )
+        return
+    _note_sent(entity_id, "set_temperature", {"temperature": setpoint}, state, area_id=area_id)
+    _remember_command(entity_id, "set_temperature", {"temperature": setpoint})
 
 
 async def _send_off(hass: HomeAssistant, entity_id: str, *, area_id: str) -> bool:
+    state = hass.states.get(entity_id)
+    if _held_back(entity_id, "set_hvac_mode", {"hvac_mode": "off"}, area_id=area_id):
+        return False
     try:
         await async_device_call(
             hass,
@@ -468,6 +602,7 @@ async def _send_off(hass: HomeAssistant, entity_id: str, *, area_id: str) -> boo
             {"entity_id": entity_id, "hvac_mode": "off"},
         )
     except Exception:  # noqa: BLE001
+        _note_sent(entity_id, "set_hvac_mode", {"hvac_mode": "off"}, state, area_id=area_id, failed=True)
         _LOGGER.warning(
             "Area '%s': climate.set_hvac_mode(off) failed on '%s'",
             area_id,
@@ -475,6 +610,7 @@ async def _send_off(hass: HomeAssistant, entity_id: str, *, area_id: str) -> boo
             exc_info=True,
         )
         return False
+    _note_sent(entity_id, "set_hvac_mode", {"hvac_mode": "off"}, state, area_id=area_id)
     _remember_command(entity_id, "set_hvac_mode", {"hvac_mode": "off"})
     return True
 
@@ -591,6 +727,7 @@ async def async_turn_off_climate(
         )
 
         if state and state.state == "off":
+            _note_shown(entity_id, "set_hvac_mode", {"hvac_mode": "off"}, area_id=area_id)
             if permanently_off:
                 if effective_setpoint is not None:
                     await _send_idle_setpoint(hass, entity_id, state, effective_setpoint, area_id=area_id)
@@ -663,6 +800,12 @@ async def async_turn_off_climate(
             state.attributes.get("target_temp_low") if not is_cooling else state.attributes.get("target_temp_high")
         )
         if cur_check is not None and round(cur_check, 1) == round(fallback_temp, 1):
+            _note_shown(
+                entity_id,
+                "set_temperature",
+                {"target_temp_low": fallback_temp, "target_temp_high": fallback_temp},
+                area_id=area_id,
+            )
             return
         if cur_check is None and _should_use_cache(state):
             cached = _last_commands.get(entity_id)
@@ -680,6 +823,7 @@ async def async_turn_off_climate(
     else:
         current_temp_setting = state.attributes.get("temperature")
         if current_temp_setting is not None and round(current_temp_setting, 1) == round(fallback_temp, 1):
+            _note_shown(entity_id, "set_temperature", {"temperature": fallback_temp}, area_id=area_id)
             return
         if current_temp_setting is None and _should_use_cache(state):
             cached = _last_commands.get(entity_id)
@@ -692,6 +836,8 @@ async def async_turn_off_climate(
                 return
         svc_data = {"entity_id": entity_id, "temperature": fallback_temp}
 
+    if _held_back(entity_id, "set_temperature", svc_data, area_id=area_id):
+        return
     _LOGGER.debug(
         "Area '%s': device '%s' has no 'off' mode, setting temperature to %s as fallback",
         area_id,
@@ -705,8 +851,10 @@ async def async_turn_off_climate(
             "set_temperature",
             svc_data,
         )
+        _note_sent(entity_id, "set_temperature", svc_data, state, area_id=area_id)
         _remember_command(entity_id, "set_temperature", svc_data)
     except Exception:  # noqa: BLE001
+        _note_sent(entity_id, "set_temperature", svc_data, state, area_id=area_id, failed=True)
         _LOGGER.warning(
             "Area '%s': climate.set_temperature(%s) fallback failed on '%s'",
             area_id,
@@ -846,6 +994,7 @@ async def async_idle_device(
         # Redundancy check: already at setback temp
         current_temp_attr = state.attributes.get("temperature")
         if current_temp_attr is not None and abs(float(current_temp_attr) - ha_t) < 0.1:
+            _note_shown(entity_id, "set_temperature", {"temperature": ha_t}, area_id=area_id)
             return True
 
         # Cache check (only for devices without reliable state feedback)
@@ -853,6 +1002,9 @@ async def async_idle_device(
             cached = _last_commands.get(entity_id)
             if cached and cached.get("service") == "set_temperature" and cached.get("temperature") == ha_t:
                 return True
+
+        if _held_back(entity_id, "set_temperature", {"temperature": ha_t}, area_id=area_id):
+            return False
 
         _LOGGER.debug(
             "Area '%s': setback on '%s' — target %.1f → %.1f",
@@ -868,8 +1020,10 @@ async def async_idle_device(
                 "set_temperature",
                 {"entity_id": entity_id, "temperature": ha_t},
             )
+            _note_sent(entity_id, "set_temperature", {"temperature": ha_t}, state, area_id=area_id)
             _remember_command(entity_id, "set_temperature", {"temperature": ha_t})
         except Exception:  # noqa: BLE001
+            _note_sent(entity_id, "set_temperature", {"temperature": ha_t}, state, area_id=area_id, failed=True)
             _LOGGER.warning(
                 "Area '%s': climate.set_temperature(%.1f) failed on '%s'",
                 area_id,
@@ -911,6 +1065,7 @@ async def async_idle_device(
 
     # Redundancy check: already in fan_only with correct fan_mode
     if state and state.state == "fan_only":
+        _note_shown(entity_id, "set_hvac_mode", {"hvac_mode": "fan_only"}, area_id=area_id)
         current_fan = state.attributes.get("fan_mode")
         if fan_mode is None or current_fan == fan_mode:
             return False
@@ -923,6 +1078,8 @@ async def async_idle_device(
             if fan_mode is None or (cached_fan is not None and cached_fan.get("fan_mode") == fan_mode):
                 return False
 
+    if _held_back(entity_id, "set_hvac_mode", {"hvac_mode": "fan_only"}, area_id=area_id):
+        return False
     try:
         await async_device_call(
             hass,
@@ -930,11 +1087,13 @@ async def async_idle_device(
             "set_hvac_mode",
             {"entity_id": entity_id, "hvac_mode": "fan_only"},
         )
+        _note_sent(entity_id, "set_hvac_mode", {"hvac_mode": "fan_only"}, state, area_id=area_id)
         _remember_command(entity_id, "set_hvac_mode", {"hvac_mode": "fan_only"})
         # The device may have come back to fan_only on another speed than last time
         _last_by_service.pop((entity_id, "set_fan_mode"), None)
         _sent_at.pop((entity_id, "set_fan_mode"), None)
     except Exception:  # noqa: BLE001
+        _note_sent(entity_id, "set_hvac_mode", {"hvac_mode": "fan_only"}, state, area_id=area_id, failed=True)
         _LOGGER.warning(
             "Area '%s': climate.set_hvac_mode(fan_only) failed on '%s'",
             area_id,
@@ -3101,7 +3260,7 @@ class MPCController:
                     {"entity_id": eid, "temperature": self._hold_setpoint_ha(eid, target, hvac)},
                     temp_intent=hvac,
                 )
-                if result != _CALL_FAILED:
+                if result not in (_CALL_FAILED, _CALL_HELD):
                     # The plain target is below any throttle level: no throttle on top of it this hold
                     _hold_modulated.add(eid)
                     if overshoot:
@@ -3212,7 +3371,7 @@ class MPCController:
         result = await self._call(
             "set_temperature", {"entity_id": eid, "temperature": round(level, 2)}, temp_intent=hvac
         )
-        if result != _CALL_FAILED:
+        if result not in (_CALL_FAILED, _CALL_HELD):
             _hold_modulated.add(eid)
 
     def direct_target(self, mode: str, target: float) -> float:
@@ -3387,7 +3546,7 @@ class MPCController:
     async def _call(self, service: str, data: dict, *, temp_intent: str = "", deadband: float | None = None) -> str:
         """Send a climate service call unless the device already holds the value.
 
-        Returns ``_CALL_SENT``, ``_CALL_CONFIRMED``, ``_CALL_SKIPPED`` or ``_CALL_FAILED``.
+        Returns ``_CALL_SENT``, ``_CALL_CONFIRMED``, ``_CALL_SKIPPED``, ``_CALL_FAILED`` or ``_CALL_HELD``.
         A sent command also remembers the targets it was computed for, which is what
         the compressor hold compares against (``_active_targets``).
         """
@@ -3642,11 +3801,16 @@ class MPCController:
         if skip:
             if confirmed and eid:
                 _note_applied(eid, service, data)
+                _note_shown(eid, service, data, area_id=self._area_id)
             if service == "set_temperature" and eid and self._idle_targets is not None:
                 # After a reload nothing has been sent yet although the unit already runs: start the
                 # hold reference here, but never replace a remembered one (that is what a send does)
                 _active_targets.setdefault(eid, (self._idle_targets.heat, self._idle_targets.cool))
             return _CALL_CONFIRMED if confirmed or cache_checked else _CALL_SKIPPED
+
+        if eid and _held_back(eid, service, data, area_id=self._area_id):
+            _dwell_reasserting.pop(eid, None)
+            return _CALL_HELD
 
         # A switch-on goes out as set_hvac_mode first, then the setpoint with the mode again
         previous = _last_commands.get(eid) if eid else None
@@ -3657,6 +3821,7 @@ class MPCController:
         try:
             await async_device_call(self.hass, "climate", service, data)
             if eid:
+                _note_sent(eid, service, data, state, area_id=self._area_id)
                 _remember_command(eid, service, data)
                 if self._idle_targets is not None:
                     _active_targets[eid] = (self._idle_targets.heat, self._idle_targets.cool)
@@ -3668,6 +3833,8 @@ class MPCController:
                         switched_on=switches_on,
                     )
         except Exception:  # noqa: BLE001
+            if eid:
+                _note_sent(eid, service, data, state, area_id=self._area_id, failed=True)
             _LOGGER.warning(
                 "Area '%s': climate.%s failed on '%s'",
                 self._area_id,

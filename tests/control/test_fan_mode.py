@@ -214,6 +214,7 @@ async def test_fan_only_uses_the_devices_spelling_of_the_fan_mode():
     fan_calls = [c for c in hass.services.async_call.call_args_list if c[0][1] == "set_fan_mode"]
     assert [c[0][2]["fan_mode"] for c in fan_calls] == ["Low"]
 
+    clear_command_cache()  # another device under the same entity id
     hass = build_hass()
     devices = _fan_only_ac(hass, "cool", ["Auto", "Low", "Medium Low"], idle_fan_mode="medium_low")
     await async_idle_device(hass, "climate.ac1", devices, area_id="living_room")

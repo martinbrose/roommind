@@ -331,6 +331,35 @@ def test_build_device_states_with_ha_state(hass):
     assert dev["last_command"] == {"service": "set_hvac_mode", "hvac_mode": "heat"}
 
 
+def test_build_device_states_shows_pending_retries(hass):
+    """A command the device has not taken shows its sends and retry wait (#626)."""
+    from custom_components.roommind.control.mpc_controller import _Attempt
+
+    state = MagicMock()
+    state.state = "heat"
+    state.attributes = {"hvac_modes": ["off", "heat"], "temperature": 5.0}
+    hass.states.get = MagicMock(return_value=state)
+    devices = [{"entity_id": "climate.trv", "type": "trv", "role": "auto"}]
+    attempts = {
+        ("climate.trv", "set_hvac_mode"): _Attempt(
+            signature=frozenset({("hvac_mode", "off")}), strikes=3, failed=False, retry_at=1240.0
+        ),
+        ("climate.other", "set_hvac_mode"): _Attempt(
+            signature=frozenset({("hvac_mode", "off")}), strikes=1, failed=True, retry_at=1060.0
+        ),
+    }
+    with (
+        patch("custom_components.roommind.diagnostics._last_commands", {}),
+        patch("custom_components.roommind.diagnostics._attempts", attempts),
+        patch("custom_components.roommind.diagnostics._now", return_value=1000.0),
+    ):
+        result = _build_device_states(hass, devices)
+
+    assert result[0]["pending_retries"] == {
+        "set_hvac_mode": {"command": {"hvac_mode": "off"}, "sends": 3, "failed": False, "retry_in_s": 240}
+    }
+
+
 def test_build_device_states_entity_not_found(hass):
     """Device with missing HA entity shows not_found."""
     hass.states.get = MagicMock(return_value=None)

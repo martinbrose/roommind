@@ -219,6 +219,15 @@ RoomMind keeps the TRV in its current heating mode but lowers the setpoint to th
 
 Useful for battery-powered Zigbee TRVs that enter deep sleep when set to `off` and then stop reacting to commands. `Low` keeps the valve responsive while effectively stopping heating.
 
+## Commands a Device Does Not Take
+
+When a command fails (the integration raises an error or the device does not answer within 30 seconds), or goes out but the device still does not show it a cycle later, RoomMind does not send the same command every 30 seconds. It waits 1 minute before the next attempt, then 2, 4, 8 and 16 minutes, and from then on 30 minutes. This matters on radios with a duty-cycle budget: a Homematic CCU may send only 1 % of the time on 868 MHz, and when that budget is used up, Homematic(IP) Local rolls a command back or it times out. Repeating it every cycle used up the budget the CCU needed to recover.
+
+- Each device and command type (mode, setpoint) waits on its own. The wait ends as soon as the device shows the value.
+- After a failure every value of that command type waits, since the device did not answer: a recomputed setpoint is held back too. After a command that went out but did not show yet, only that same command waits; a different decision (e.g. heating again) is sent at once.
+- Devices without state feedback (IR units) keep their own rules: RoomMind cannot see whether they took a command, so only failed sends wait.
+- The log shows `next try in ... s` at info level from the second send of a command, and the diagnostics download lists `pending_retries` per device.
+
 ## Evaporator Drying
 
 `Settings -> Evaporator drying` (with a per-device override in `Devices`) keeps an AC's indoor fan running for a while after cooling stops, before the unit really switches off.

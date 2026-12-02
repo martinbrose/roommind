@@ -11,7 +11,7 @@ from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 
 from .const import DEFAULT_CONTROL_MODE, DOMAIN, HEATING_SYSTEM_RADIATOR, VERSION
-from .control.mpc_controller import _active_targets, _last_commands, _now, _sent_at
+from .control.mpc_controller import _active_targets, _attempts, _last_commands, _now, _sent_at
 from .control.residual_heat import residual_tau
 from .utils.history_store import DETAIL_FIELDS
 
@@ -106,6 +106,19 @@ def _build_device_states(hass: HomeAssistant, devices: list[dict]) -> list[dict[
             entry["command_age_s"] = ages
         if eid in _active_targets:
             entry["active_target"] = list(_active_targets[eid])
+        # Commands that failed or do not show on the device yet, and their retry wait (#626)
+        retries = {
+            service: {
+                "command": dict(sorted(attempt.signature)),
+                "sends": attempt.strikes,
+                "failed": attempt.failed,
+                "retry_in_s": max(0, round(attempt.retry_at - now)),
+            }
+            for (cmd_eid, service), attempt in _attempts.items()
+            if cmd_eid == eid
+        }
+        if retries:
+            entry["pending_retries"] = retries
         result.append(entry)
     return result
 

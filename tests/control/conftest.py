@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 
 def build_hass():
@@ -40,3 +42,11 @@ def _make_ac_state_for_plan(hvac_modes, current_state="heat"):
     state.state = current_state
     state.attributes = {"hvac_modes": hvac_modes, "min_temp": 5.0, "max_temp": 30.0, "temperature": None}
     return state
+
+
+@pytest.fixture
+def retry_clock():
+    """The controller's monotonic clock, moved on by the test (retry waits, #626)."""
+    t = {"now": 1000.0}
+    with patch("custom_components.roommind.control.mpc_controller._now", side_effect=lambda: t["now"]):
+        yield t
